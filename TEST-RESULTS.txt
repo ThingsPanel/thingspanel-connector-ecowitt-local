@@ -1,0 +1,13 @@
+=== RUN   TestDiscoveryAndData
+--- PASS: TestDiscoveryAndData (0.03s)
+=== RUN   TestDeniedAndMalformed
+--- PASS: TestDeniedAndMalformed (0.00s)
+PASS
+ok  	github.com/ThingsPanel/thingspanel-connector-ecowitt-local	0.078s
+c312f01d3a0859abee4d772454dc64ea7fdb6c6ad9593373e73aa51db1f476d5  /tmp/southenv-bin/ecowitt-amd64
+f34e956bc992e8f38eccdfe4e199824c1d658bf3439e92213ebe5e73036dc9ef  /tmp/southenv-bin/ecowitt-arm64
+SDK actual binary smoke
+{"instanceID":"demo","serviceIdentifier":"ecowitt-local","status":"ok"}
+
+{"schema":{"properties":{"base_url":{"description":"设备已授权的私有 IP，例如 http://192.168.1.10","title":"服务地址","type":"string"},"station_id":{"title":"稳定网关标识（自定义，换设备必须修改）","type":"string"}},"required":["base_url","station_id"],"title":"Ecowitt 局域网只读连接","type":"object","x-order":["base_url","station_id"]}}
+
