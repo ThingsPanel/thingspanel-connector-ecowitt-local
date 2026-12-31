@@ -1,0 +1,22 @@
+name: Connector compatibility review (no publish)
+on:
+  push:
+    branches: [review/ecowitt-snapshot-20261230]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+      - run: |
+          go mod verify
+          go test -race -count=1 -v ./...
+          go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/ecowitt-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/ecowitt-arm64 .
+          file /tmp/ecowitt-amd64 /tmp/ecowitt-arm64

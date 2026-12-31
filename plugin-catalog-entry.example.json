@@ -1,6 +1,6 @@
 {
   "id": "ecowitt-local",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "kind": "service",
   "description": "Ecowitt local weather read-only",
   "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -29,9 +29,18 @@
         "sub_topic_prefix": "plugin/ecowitt-local/",
         "http_address": "{alias}:{http_port}"
       }
-    }
+    },
+    "network_alias": "ecowitt-local"
   },
   "identity": {
     "token_env": "TP_PLUGIN_RUNTIME_TOKEN"
+  },
+  "env_user": {
+    "ECOWITT_ALLOWED_IPS": {
+      "description": "Explicit approved numeric private device IPs; comma separated, no DNS or public endpoints. Dedicated tenant/site isolation required.",
+      "pattern": "[0-9A-Fa-f:.]+(?: *, *[0-9A-Fa-f:.]+)*",
+      "required": true,
+      "secret": false
+    }
   }
 }

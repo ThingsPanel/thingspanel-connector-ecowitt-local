@@ -58,6 +58,22 @@ func newServiceClient(cfg map[string]any) (*serviceClient, error) {
 	if !allowed {
 		return nil, fmt.Errorf("device IP not approved")
 	}
+	port := u.Port()
+	if port != "" {
+		n, e := strconv.Atoi(port)
+		if e != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("invalid HTTP port")
+		}
+		port = strconv.Itoa(n)
+	}
+	if port == "" || port == "80" {
+		base = "http://" + ip.String()
+		if ip.Is6() {
+			base = "http://[" + ip.String() + "]"
+		}
+	} else {
+		base = "http://" + net.JoinHostPort(ip.String(), port)
+	}
 	station := value(cfg, "station_id")
 	if station == "" || len(station) > 80 {
 		return nil, fmt.Errorf("station_id required, max 80 bytes")
@@ -78,10 +94,20 @@ type channelReading struct {
 	Unit     string `json:"unit"`
 	Humidity string `json:"humidity"`
 }
+type indoorReading struct {
+	Temp        string `json:"intemp"`
+	Unit        string `json:"unit"`
+	Humidity    string `json:"inhum"`
+	HumidityAlt string `json:"inhumi"`
+	Abs         string `json:"abs"`
+	Rel         string `json:"rel"`
+}
 type liveResponse struct {
-	Common   []weatherReading `json:"common_list"`
-	Rain     []weatherReading `json:"rain"`
-	Channels []channelReading `json:"ch_aisle"`
+	Common    []weatherReading `json:"common_list"`
+	Rain      []weatherReading `json:"rain"`
+	PiezoRain []weatherReading `json:"piezoRain"`
+	Indoor    []indoorReading  `json:"wh25"`
+	Channels  []channelReading `json:"ch_aisle"`
 }
 
 func number(raw, unit, kind string) (float64, bool) {
@@ -131,9 +157,32 @@ func number(raw, unit, kind string) (float64, bool) {
 		}
 		return n, n >= 0
 	case "rain":
-		return n, strings.EqualFold(unit, "mm") && n >= 0
+		switch strings.ToLower(unit) {
+		case "mm":
+		case "in":
+			n *= 25.4
+		default:
+			return 0, false
+		}
+		return n, n >= 0 && !math.IsInf(n, 0)
 	case "rainrate":
-		return n, (strings.EqualFold(unit, "mm/hr") || strings.EqualFold(unit, "mm/h")) && n >= 0
+		switch strings.ToLower(unit) {
+		case "mm/hr", "mm/h":
+		case "in/hr", "in/h":
+			n *= 25.4
+		default:
+			return 0, false
+		}
+		return n, n >= 0 && !math.IsInf(n, 0)
+	case "pressure":
+		switch strings.ToLower(unit) {
+		case "hpa":
+		case "inhg":
+			n *= 33.8638866667
+		default:
+			return 0, false
+		}
+		return n, n > 0 && !math.IsInf(n, 0)
 	}
 	return 0, false
 }
@@ -191,8 +240,52 @@ func (c *serviceClient) devices(ctx context.Context) ([]remoteDevice, error) {
 			}
 		}
 	}
+	for _, v := range r.PiezoRain {
+		var key, kind string
+		switch strings.ToLower(v.ID) {
+		case "0x10", "16":
+			key, kind = "piezo_daily_rain_mm", "rain"
+		case "0x0e", "14":
+			key, kind = "piezo_rain_rate_mm_h", "rainrate"
+		}
+		if key == "" {
+			continue
+		}
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate piezo metric")
+		}
+		seen[key] = true
+		if n, ok := number(v.Val, v.Unit, kind); ok {
+			station[key] = n
+		}
+	}
 	if len(station) > 0 {
 		out = append(out, remoteDevice{c.station + "/outdoor", "Ecowitt outdoor", "weather", station, "", now})
+	}
+	if len(r.Indoor) == 1 {
+		v := r.Indoor[0]
+		m := map[string]any{}
+		if x, ok := number(v.Temp, v.Unit, "temperature"); ok {
+			m["temperature_c"] = x
+		}
+		h := v.Humidity
+		if h == "" {
+			h = v.HumidityAlt
+		}
+		if v.Humidity == "" || v.HumidityAlt == "" || v.Humidity == v.HumidityAlt {
+			if x, ok := number(h, "", "humidity"); ok {
+				m["humidity_pct"] = x
+			}
+		}
+		if x, ok := number(v.Abs, "", "pressure"); ok {
+			m["absolute_pressure_hpa"] = x
+		}
+		if x, ok := number(v.Rel, "", "pressure"); ok {
+			m["relative_pressure_hpa"] = x
+		}
+		if len(m) > 0 {
+			out = append(out, remoteDevice{c.station + "/indoor", "Ecowitt indoor", "environment", m, "", now})
+		}
 	}
 	channels := map[int]bool{}
 	for _, v := range r.Channels {
@@ -219,16 +312,18 @@ func (c *serviceClient) devices(ctx context.Context) ([]remoteDevice, error) {
 }
 
 type handler struct {
-	info      sdk.ConnectorInfo
-	mu        sync.RWMutex
-	bound     map[string]map[string]any // platform device ID -> merged service and device config
-	tokens    map[string]string
-	clients   map[string]mqtt.Client
-	reconcile chan struct{}
+	info          sdk.ConnectorInfo
+	mu            sync.RWMutex
+	bound         map[string]map[string]any // platform device ID -> merged service and device config
+	tokens        map[string]string
+	clients       map[string]mqtt.Client
+	reconcile     chan struct{}
+	snapshots     *gatewaySnapshots
+	lastPublished map[string]time.Time
 }
 
 func newHandler(info sdk.ConnectorInfo) *handler {
-	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, reconcile: make(chan struct{}, 1)}
+	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, reconcile: make(chan struct{}, 1), snapshots: newGatewaySnapshots(), lastPublished: map[string]time.Time{}}
 }
 
 func (h *handler) FormConfig(context.Context) (sdk.FormConfig, error) {
@@ -263,7 +358,7 @@ func (h *handler) ListDevices(ctx context.Context, req sdk.DeviceListRequest) (s
 	if err != nil {
 		return sdk.DeviceListResponse{}, err
 	}
-	items, err := c.devices(ctx)
+	items, err := h.snapshots.devices(ctx, c)
 	if err != nil {
 		return sdk.DeviceListResponse{}, err
 	}
@@ -273,7 +368,7 @@ func (h *handler) ListDevices(ctx context.Context, req sdk.DeviceListRequest) (s
 			continue
 		}
 		externalNumber := deviceNumber(d.ID)
-		list = append(list, sdk.DiscoveredDevice{DeviceName: d.Name, DeviceNumber: externalNumber, Description: "Ecowitt sensor (" + d.Type + ")", ProtocolConfig: marshal(map[string]any{"remote_id": d.ID, "metric": d.Type, "device_number": externalNumber}), AdditionalInfo: marshal(map[string]any{"unit": d.Unit, "value": d.Value})})
+		list = append(list, sdk.DiscoveredDevice{DeviceName: d.Name, DeviceNumber: externalNumber, Description: "Ecowitt sensor (" + d.Type + ")", ProtocolConfig: marshal(map[string]any{"remote_id": d.ID, "metric": d.Type, "device_number": externalNumber}), AdditionalInfo: marshal(map[string]any{"unit": d.Unit, "value": d.Value, "observed_at": d.UpdatedAt.UTC().Format(time.RFC3339Nano)})})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].DeviceNumber < list[j].DeviceNumber })
 	page, size := req.Page, req.PageSize
@@ -309,6 +404,9 @@ func (h *handler) OnDeviceAdd(_ context.Context, req sdk.DeviceAddRequest) error
 		}
 		delete(h.clients, req.DeviceID)
 	}
+	if !reflect.DeepEqual(h.bound[req.DeviceID], req.DeviceConfig) || h.tokens[req.DeviceID] != req.AccessToken {
+		delete(h.lastPublished, req.DeviceID)
+	}
 	h.bound[req.DeviceID] = clone(req.DeviceConfig)
 	h.tokens[req.DeviceID] = req.AccessToken
 	return nil
@@ -316,6 +414,9 @@ func (h *handler) OnDeviceAdd(_ context.Context, req sdk.DeviceAddRequest) error
 func (h *handler) OnConfigUpdate(_ context.Context, req sdk.ConfigUpdateRequest) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !reflect.DeepEqual(h.bound[req.DeviceID], req.DeviceConfig) {
+		delete(h.lastPublished, req.DeviceID)
+	}
 	h.bound[req.DeviceID] = clone(req.DeviceConfig)
 	return nil
 }
@@ -323,6 +424,7 @@ func (h *handler) OnDeviceDelete(_ context.Context, req sdk.DeviceDeleteRequest)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.bound, req.DeviceID)
+	delete(h.lastPublished, req.DeviceID)
 	delete(h.tokens, req.DeviceID)
 	if c := h.clients[req.DeviceID]; c != nil {
 		c.Disconnect(250)
@@ -409,7 +511,7 @@ func (h *handler) publishTelemetry(ctx context.Context) {
 			h.offline(deviceID, cfg, tokens[deviceID])
 			continue
 		}
-		devices, err := client.devices(ctx)
+		devices, err := h.snapshots.devices(ctx, client)
 		if err != nil {
 			h.offline(deviceID, cfg, tokens[deviceID])
 			continue
@@ -430,26 +532,27 @@ func (h *handler) publishTelemetry(ctx context.Context) {
 		if m == nil {
 			continue
 		}
-		h.mu.RLock()
-		if !reflect.DeepEqual(cfg, h.bound[deviceID]) || tokens[deviceID] != h.tokens[deviceID] {
-			h.mu.RUnlock()
+		h.mu.Lock()
+		if !reflect.DeepEqual(cfg, h.bound[deviceID]) || tokens[deviceID] != h.tokens[deviceID] || !found.UpdatedAt.After(h.lastPublished[deviceID]) {
+			h.mu.Unlock()
 			continue
 		}
 		payloadMap := clone(found.Value)
 		payloadMap["observed_at"] = found.UpdatedAt.UTC().Format(time.RFC3339Nano)
 		payload, err := json.Marshal(payloadMap)
 		if err != nil {
-			h.mu.RUnlock()
+			h.mu.Unlock()
 			continue
 		}
 		t := m.Publish("devices/telemetry", 1, false, payload)
 		if !t.WaitTimeout(5*time.Second) || t.Error() != nil {
-			h.mu.RUnlock()
+			h.mu.Unlock()
 			continue
 		}
+		h.lastPublished[deviceID] = found.UpdatedAt
 		st := m.Publish("devices/status/"+deviceID, 1, false, []byte("1"))
 		st.WaitTimeout(5 * time.Second)
-		h.mu.RUnlock()
+		h.mu.Unlock()
 	}
 }
 
